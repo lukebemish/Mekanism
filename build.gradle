@@ -3,10 +3,8 @@ import com.modrinth.minotaur.dependencies.ModDependency
 import com.modrinth.minotaur.dependencies.VersionDependency
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
-import mekanism.AllJar
 import mekanism.IntegrationScope
 import mekanism.IntegrationSettings
-import mekanism.MergeModuleResources
 import mekanism.OptimizePng
 import mekanism.OutputChangelog
 import mekanism.PerModule
@@ -20,11 +18,10 @@ import org.gradle.buildconfiguration.tasks.UpdateDaemonJvm
 import java.util.function.Consumer
 
 plugins {
-    id('org.ajoberstar.grgit.service')//Version declared in buildSrc
+    id('mekanism.conventions')
     id('net.darkhax.curseforgegradle').version('1.3.33')
     id('com.modrinth.minotaur').version('2.9.0')
-    id('java')
-    id('eclipse')
+    id('java-library')
     id('idea')
     id('maven-publish')
     id('net.neoforged.moddev').version('2.0.141')//https://projects.neoforged.net/neoforged/moddevgradle
@@ -40,8 +37,6 @@ tasks.named('updateDaemonJvm', UpdateDaemonJvm, {
     languageVersion = JavaLanguageVersion.of("${java_version}")
 })
 
-defaultTasks('build')
-
 idea {
     module {
         //Exclude directories from being managed
@@ -49,12 +44,11 @@ idea {
             excludeDirs.add(file(excludeDirName))
         }
         //Tell IDEA to always download sources/javadoc artifacts from maven.
-        downloadJavadoc = true
         downloadSources = true
     }
 }
 
-ext {
+mekanismModules {
     secondaryModules = ['additions', 'generators', 'tools']
     extraTypes = ['datagen']
     //Set this to false if you need to generate package infos for currently non-compiling source sets
@@ -80,12 +74,16 @@ ext {
     ]
 }
 
-sourceSets {
-    api {
+java.registerFeature('api') {
+    usingSourceSet(sourceSets.create('api') {
         //The API has no resources
         resources.srcDirs = []
-    }
-    main {
+        setupLocalRuntime(it) // Sets up localRuntime
+    })
+}
+
+sourceSets {
+    core {
         resources {
             include('**/**')
             // copy everything else, but blender, psd, and bbmodel files.
@@ -93,17 +91,23 @@ sourceSets {
             exclude('**/*.blend', '**/*.bbmodel', '**/*.psd', '.cache')
             //Add the generated main module resources
             srcDirs += ['src/datagen/generated/mekanism']
+            srcDirs += ['src/main/resources']
         }
-        compileClasspath += api.output
+        
+        java {
+            srcDirs += ['src/main/java']
+        }
+    }
+    main {
+        // Main becomes a collecting module for bundling the relevant parts for publishing
+        java.srcDirs = []
+        resources.srcDirs = []
     }
     test {
         //The test module has no resources
         resources.srcDirs = []
-        //Add the api to the output, all other ones that need to will get added via setupExtraSourceSets
-        compileClasspath += api.output
     }
     gameTest {
-        compileClasspath += api.output
         resources {
             srcDirs += ['src/gameTest/generated']
         }
@@ -112,28 +116,52 @@ sourceSets {
     // for IntelliJ. Each of these will become an IntelliJ module when the project is imported,
     // and will be set as the "main module" for the IntelliJ runs. A compile dependency
     // on the other source sets is enough, since runtime classpath is managed by MDG anyway.
-    runMain {
-        runtimeClasspath += main.runtimeClasspath + api.runtimeClasspath
-        compileClasspath += main.output + api.output
-    }
-    runData {
-        compileClasspath += runMain.compileClasspath
-        runtimeClasspath += runMain.runtimeClasspath
-    }
+    runMain {}
+    runData {}
 }
 
-configurations {
-    //Make sure all our sub source set stuff extends the proper base methods so that
-    // they can see all the dependencies we have in dependencies including neo
-    extendConfigurations(implementation, apiImplementation, testImplementation)
-    extendConfigurations(compileOnly, apiCompileOnly, testCompileOnly)
-    extendConfigurations(runtimeOnly, apiRuntimeOnly)
-    extendConfigurations(localRuntime, apiLocalRuntime)
+mekanism.integrate(sourceSets.main, sourceSets.api)
+mekanism.integrate(sourceSets.main, sourceSets.core)
+
+mekanism.inherit(sourceSets.core, sourceSets.api)
+
+mekanism.inherit(sourceSets.runMain, sourceSets.main)
+mekanism.inherit(sourceSets.runData, sourceSets.runMain)
+
+//Create sourceSets and configurations for each of the additional modules in src/$name and adds a reference to
+// the corresponding data gen's resource directory excluding the cache. It also adds the api and main mekanism
+// module to the dependencies of the source set we are setting up, and sets up all extra source sets that are
+// based on the primary added source set
+for (String name : mekanismModules.secondaryModules.get()) {
+    def sourceSet = sourceSets.create(name) {
+        java.srcDirs = []
+        resources.srcDirs = []
+    }
+    def moduleCore = sourceSets.create("${name}Core") {
+        resources {
+            //Add the generated module resources
+            srcDirs += ["src/datagen/generated/mekanism${name}"]
+            //But exclude the cache of the generated data from what gets built
+            exclude('.cache')
+            srcDirs += ["src/${name}/resources"]
+        }
+        java {
+            srcDirs += ["src/${name}/java"]
+        }
+    }
+    mekanism.integrate(sourceSet, moduleCore)
+    mekanism.inherit(moduleCore, project.sourceSets.core)
+    java.registerFeature(name) {
+        usingSourceSet(sourceSet)
+        withSourcesJar()
+    }
+    setupLocalRuntime(moduleCore)
+    //Create all secondary sourceSets for this module
+    setupExtraSourceSets(sourceSet, moduleCore)
 }
 
 //Create sourceSets for the various integrations we have that we might want to be able to disable when porting
-// We do this before creating the secondary modules, as we want to allow them to also reference the integrations in case they have their own integrations
-for (def integration : integrations as Map<String, IntegrationSettings>) {
+for (def integration : mekanismModules.integrations.get()) {
     setupIntegrationSourceSet(integration.key, integration.value)
 }
 
@@ -142,53 +170,14 @@ setGroups(sourceSets.test)
 setGroups(sourceSets.runMain)
 setGroups(sourceSets.runData)
 //Add all extra source sets that the main sourceSet should have
-setupExtraSourceSets(sourceSets.main)
-setupExtraSourceSets(sourceSets.gameTest, false)
+setupExtraSourceSets(sourceSets.main, sourceSets.core)
 
-//Create sourceSets and configurations for each of the additional modules in src/$name and adds a reference to
-// the corresponding data gen's resource directory excluding the cache. It also adds the api and main mekanism
-// module to the dependencies of the source set we are setting up, and sets up all extra source sets that are
-// based on the primary added source set
-for (String name : secondaryModules) {
-    def sourceSet = sourceSets.create(name)
-    sourceSet.resources {
-        //Add the generated module resources
-        srcDirs += ["src/datagen/generated/mekanism${name}"]
-        //But exclude the cache of the generated data from what gets built
-        exclude('.cache')
-    }
-    sourceSet.compileClasspath += sourceSets.api.output
-    sourceSet.compileClasspath += sourceSets.main.output
-    //Expose the module's created source set to the corresponding per module integrations
-    for (def integration : integrations as Map<String, IntegrationSettings>) {
-        if (integration.value.perModule().enabled()) {
-            if (integration.value.scope().hasBase) {
-                def integrationSource = getIntegrationSourceSet(integration.key, name).get()
-                integrationSource.compileClasspath += sourceSet.output
-                integrationSource.runtimeClasspath += sourceSet.runtimeClasspath
-            }
-            if (integration.value.scope().hasData && integration.value.perModule().datagen()) {
-                def integrationDataSource = getIntegrationDataSourceSet(integration.key, name).get()
-                integrationDataSource.compileClasspath += sourceSet.output
-                integrationDataSource.runtimeClasspath += sourceSet.runtimeClasspath
-            }
-        }
-    }
-    //Create all secondary sourceSets for this module
-    setupExtraSourceSets(sourceSet)
-}
-
-void setupConfigurationExtensions(SourceSet base, SourceSet from, boolean addToClasspath = true) {
-    //Setup and extend configurations for alternate modules. First by making the implementation, compileOnly, runtimeOnly, localRuntime equivalents
-    // for those modules extend the main ones
-    for (def type : ['implementation', 'compileOnly', 'runtimeOnly', 'localRuntime']) {
-        def baseConfig = project.configurations.maybeCreate(base.getTaskName(null, type))
-        // If this is a secondary module then make the base tasks extend the builtin ones
-        if (base != from) {
-            baseConfig.extendsFrom(project.configurations.named(from.getTaskName(null, type)).get())
-        }
-        if (addToClasspath && type == 'localRuntime') {
-            base.runtimeClasspath += baseConfig
+void setupLocalRuntime(SourceSet base) {
+    // What it says on the tin
+    if (project.configurations.named { it == base.getTaskName(null, 'localRuntime') }.names.empty) {
+        final localRuntime = project.configurations.dependencyScope(base.getTaskName(null, 'localRuntime'))
+        project.configurations.named(base.getTaskName(null, 'runtimeClasspath')) {
+            extendsFrom localRuntime
         }
     }
 }
@@ -210,12 +199,9 @@ def setupIntegrationSourceSet(String name, IntegrationSettings settings) {
         //TODO: Is this necessary? Do we have AP sources for integrations? We gather names from the CrT one, but I am unsure if that would output to this
         integration.java.srcDir(project.file("build/generated/sources/annotationProcessor/java/${integration.name}"))
 
-        integration.compileClasspath += sourceSets.api.output
-        integration.compileClasspath += sourceSets.main.output
-        integration.runtimeClasspath += sourceSets.main.runtimeClasspath
-        //Note: We don't currently expose integrations to junit or gametests
+        mekanism.inherit(integration, sourceSets.core)
 
-        setupConfigurationExtensions(integration, sourceSets.main)
+        setupLocalRuntime(integration)
         addIntegrationIfShouldCompile(integration, name, 'main', settings)
     }
 
@@ -230,31 +216,25 @@ def setupIntegrationSourceSet(String name, IntegrationSettings settings) {
         integrationData.resources.srcDirs = ["src/datagen/integration/${path}/resources"]
         setGroups(integrationData)
 
-        integrationData.compileClasspath += sourceSets.api.output
-        integrationData.compileClasspath += sourceSets.main.output
-        if (integration == null) {
-            integrationData.runtimeClasspath += sourceSets.main.runtimeClasspath
-            setupConfigurationExtensions(integrationData, sourceSets.main)
-        } else {
-            integrationData.compileClasspath += integration.output
-            integrationData.runtimeClasspath += integration.runtimeClasspath
-            setupConfigurationExtensions(integrationData, integration)
+        mekanism.inherit(integrationData, sourceSets.core)
+        setupLocalRuntime(integrationData)
+        if (integration != null) {
+            mekanism.inherit(integrationData, integration)
         }
 
         if (settings.shouldCompile()) {
             // And add it to the datagen runs
-            sourceSets.runData.compileClasspath += integrationData.output
-            sourceSets.runData.runtimeClasspath += integrationData.runtimeClasspath
+            mekanism.inherit(sourceSets.runData, integrationData)
         } else {
             //Note: We need to exclude the code or IntelliJ gets confused when rebuilding to try and hotswap
             println("Disabling main datagen compilation of ${name} integration")
-            if (excludeDisabled) integrationData.java.exclude('mekanism/')
+            if (mekanismModules.excludeDisabled.get()) integrationData.java.exclude('mekanism/')
         }
     }
 
     if (settings.perModule().enabled()) {
         //Setup per module integrations
-        for (String module : secondaryModules) {
+        for (String module : mekanismModules.secondaryModules.get()) {
             SourceSet moduleIntegration = null
             if (integration != null) {
                 moduleIntegration = sourceSets.create(IntegrationSettings.getName(name, module))
@@ -263,14 +243,12 @@ def setupIntegrationSourceSet(String name, IntegrationSettings settings) {
                 moduleIntegration.java.srcDir(project.file("build/generated/sources/annotationProcessor/java/${moduleIntegration.name}"))
                 setGroups(moduleIntegration)
 
-                moduleIntegration.compileClasspath += sourceSets.api.output
-                moduleIntegration.compileClasspath += sourceSets.main.output
-                moduleIntegration.compileClasspath += integration.output
-                //Note: This includes the main runtime class path
-                moduleIntegration.runtimeClasspath += integration.runtimeClasspath
-                //Note: We don't currently expose integrations to junit or gametests
+                mekanism.inherit(moduleIntegration, sourceSets."${module}Core")
+                if (integration != null) {
+                    mekanism.inherit(moduleIntegration, integration)
+                }
 
-                setupConfigurationExtensions(moduleIntegration, integration)
+                setupLocalRuntime(moduleIntegration)
                 addIntegrationIfShouldCompile(moduleIntegration, name, module, settings)
             }
 
@@ -280,29 +258,20 @@ def setupIntegrationSourceSet(String name, IntegrationSettings settings) {
                 moduleDataIntegration.resources.srcDirs = ["src/datagen/integration/${name}/${module}/resources"]
                 setGroups(moduleDataIntegration)
 
-                moduleDataIntegration.compileClasspath += sourceSets.api.output
-                moduleDataIntegration.compileClasspath += sourceSets.main.output
-                moduleDataIntegration.compileClasspath += integrationData.output
-                //Note: This includes the main runtime class path, as well as the base integration runtime class path
-                moduleDataIntegration.runtimeClasspath += integrationData.runtimeClasspath
-
-                setupConfigurationExtensions(moduleDataIntegration, integrationData)
-                if (integration != null) {
-                    moduleDataIntegration.compileClasspath += integration.output
-                }
+                mekanism.inherit(moduleDataIntegration, sourceSets."${module}Core")
+                mekanism.inherit(moduleDataIntegration, integrationData)
+                setupLocalRuntime(moduleDataIntegration)
                 if (moduleIntegration != null) {
-                    moduleDataIntegration.compileClasspath += moduleIntegration.output
-                    moduleDataIntegration.runtimeClasspath += moduleIntegration.runtimeClasspath
-                    setupConfigurationExtensions(moduleDataIntegration, moduleIntegration, false)
+                    mekanism.inherit(moduleIntegration)
                 }
+
                 if (settings.shouldCompile()) {
                     // And add it to the datagen runs
-                    sourceSets.runData.compileClasspath += moduleDataIntegration.output
-                    sourceSets.runData.runtimeClasspath += moduleDataIntegration.runtimeClasspath
+                    mekanism.inherit(sourceSets.runData, moduleDataIntegration)
                 } else {
                     //Note: We need to exclude the code or IntelliJ gets confused when rebuilding to try and hotswap
                     println("Disabling ${module} datagen compilation of ${name} integration")
-                    if (excludeDisabled) moduleDataIntegration.java.exclude('mekanism/')
+                    if (mekanismModules.excludeDisabled.get()) moduleDataIntegration.java.exclude('mekanism/')
                 }
             }
         }
@@ -311,68 +280,47 @@ def setupIntegrationSourceSet(String name, IntegrationSettings settings) {
 
 void addIntegrationIfShouldCompile(SourceSet integration, String integrationName, String module, IntegrationSettings settings) {
     if (settings.shouldCompile()) {
-        if (settings.scope().hasBase) {
-            //Add it to the main run as being something that we want to compile
-            sourceSets.runMain.compileClasspath += integration.output
-            sourceSets.runMain.runtimeClasspath += integration.runtimeClasspath
-        }
-        if (settings.scope().hasData) {
-            // And add it to the datagen runs
-            sourceSets.runData.compileClasspath += integration.output
-            sourceSets.runData.runtimeClasspath += integration.runtimeClasspath
-        }
+        mekanism.integrate(sourceSets."$module", integration)
     } else {
         //Note: We need to exclude the code or IntelliJ gets confused when rebuilding to try and hotswap
         println("Disabling ${module} compilation of ${integrationName} integration")
-        if (excludeDisabled) integration.java.exclude('mekanism/')
+        if (mekanismModules.excludeDisabled.get()) integration.java.exclude('mekanism/')
     }
 }
 
-void setupExtraSourceSets(SourceSet base, boolean includeExtra = true) {
+void setupExtraSourceSets(SourceSet base, SourceSet core) {
     setGroups(base)
+    setGroups(core)
     // Add the directory where Gradle would usually put the AP sources explicitly so IntelliJ picks it up
     // If we don't do this, IJ seems to run a weird heuristic on where to put the AP sources and put them
     // into the generated resource directory instead
-    base.java.srcDir(project.file("build/generated/sources/annotationProcessor/java/${base.name}"))
+    core.java.srcDir(project.file("build/generated/sources/annotationProcessor/java/${base.name}"))
 
     //Expose the base module to junit
-    project.sourceSets.test.compileClasspath += base.output
-    if (base != project.sourceSets.gameTest) {
-        project.sourceSets.gameTest.compileClasspath += base.output
-    }
-    //Setup and extend configurations for alternate modules. First by making the implementation, compileOnly, runtimeOnly equivalents
-    // for those modules extend the main ones
-    setupConfigurationExtensions(base, project.sourceSets.main)
+    mekanism.inherit(project.sourceSets.test, base)
+    mekanism.inherit(project.sourceSets.gameTest, base)
 
-    if (includeExtra) {
-        //And then setup and have all the extra sourceSets have their configurations extend the ones for the base module so that they can
-        // properly access the dependency
-        for (String extraType : extraTypes) {
-            //Setup a source set in extraType/$name
-            def extraSourceSet = setupExtraSourceSet(base, extraType)
-            //And then setup the configurations for it
-            setupConfigurationExtensions(extraSourceSet, base)
-            if (extraType == 'datagen') {
-                sourceSets.runData.compileClasspath += extraSourceSet.output
-                sourceSets.runData.runtimeClasspath += extraSourceSet.runtimeClasspath
-                for (def integration : integrations as Map<String, IntegrationSettings>) {
-                    if (integration.value.scope().hasData) {
-                        if (integration.value.perModule().datagen() || base == project.sourceSets.main) {
-                            def moduleDataIntegration = getIntegrationDataSourceSet(integration.key, base.name).get()
-                            moduleDataIntegration.compileClasspath += extraSourceSet.output
-                            moduleDataIntegration.runtimeClasspath += extraSourceSet.runtimeClasspath
-                            //Make the integration datagen sourceset able to use dependencies defined in the corresponding module.
-                            setupConfigurationExtensions(moduleDataIntegration, extraSourceSet, false)
-                        }
+    
+    //And then setup and have all the extra sourceSets have their configurations extend the ones for the base module so that they can
+    // properly access the dependency
+    for (String extraType : mekanismModules.extraTypes.get()) {
+        //Setup a source set in extraType/$name
+        def extraSourceSet = setupExtraSourceSet(base, extraType)
+        //And then setup the configurations for it
+        mekanism.inherit(extraSourceSet, base)
+        if (extraType == 'datagen') {
+            mekanism.inherit(sourceSets.runData, extraSourceSet)
+            for (def integration : mekanismModules.integrations.get()) {
+                if (integration.value.scope().hasData) {
+                    if (integration.value.perModule().datagen() || base == project.sourceSets.main) {
+                        def moduleDataIntegration = getIntegrationDataSourceSet(integration.key, base.name).get()
+                        mekanism.inherit(moduleDataIntegration, extraSourceSet)
                     }
                 }
             }
         }
     }
-    if (base != project.sourceSets.gameTest) {
-        sourceSets.runMain.compileClasspath += base.output
-        sourceSets.runMain.runtimeClasspath += base.runtimeClasspath
-    }
+    mekanism.inherit(sourceSets.runMain, base)
 }
 
 SourceSet setupExtraSourceSet(SourceSet baseSourceSet, String extra) {
@@ -382,22 +330,7 @@ SourceSet setupExtraSourceSet(SourceSet baseSourceSet, String extra) {
     //Resources folder for if we have anything get created by our annotation processors or in the case of game tests, for any nbt presets
     extraSourceSet.resources.srcDirs = ["src/${extra}/${name}/resources"]
     setGroups(extraSourceSet)
-    extraSourceSet.compileClasspath += project.sourceSets.api.output
-    extraSourceSet.compileClasspath += project.sourceSets.main.output
-    extraSourceSet.runtimeClasspath += project.sourceSets.main.runtimeClasspath
-    if (baseSourceSet != project.sourceSets.main) {
-        //If the base sourceSet is main it already is the extra source set and has a reference to the base one from before this if statement
-        extraSourceSet.compileClasspath += getExtraSourceSet(project.sourceSets.main, extra).get().output
-        extraSourceSet.compileClasspath += baseSourceSet.output
-        extraSourceSet.runtimeClasspath += baseSourceSet.runtimeClasspath
-    }
     return extraSourceSet
-}
-
-static void extendConfigurations(Configuration base, Configuration... configurations) {
-    for (def configuration : configurations) {
-        configuration.extendsFrom(base)
-    }
 }
 
 def getIntegrationSourceSet(String name, String module = 'main') {
@@ -417,14 +350,13 @@ Provider<SourceSet> getSourceSet(String name) {
 }
 
 setupTasks(sourceSets.main)
-for (String name : secondaryModules) {
+for (String name : mekanismModules.secondaryModules.get()) {
     setupTasks(getSourceSet(name).get())
 }
 
 void setupTasks(SourceSet sourceSet) {
     def compileTask = tasks.named(sourceSet.compileJavaTaskName, JavaCompile, {
         //Configure specific compile tasks to have the proper annotation processor info
-        options.annotationProcessorPath = configurations.annotationProcessor
         options.compilerArgs.addAll([
                 "-AmekanismModule=mekanism${sourceSet == sourceSets.main ? '' : sourceSet.name}",//annotation processor param
                 '-parameters'
@@ -457,7 +389,7 @@ void setupTasks(SourceSet sourceSet) {
             }
         }
     })
-    for (String extraType : extraTypes) {
+    for (String extraType : mekanismModules.extraTypes.get()) {
         def extraSourceSet = getExtraSourceSet(sourceSet, extraType).get()
         tasks.named(extraSourceSet.processResourcesTaskName, { dependsOn(compileTask) })
     }
@@ -469,13 +401,13 @@ void setGroups(SourceSet sourceSet) {
 }
 
 void forEachIntegrationSourceSet(Consumer<SourceSet> consumer) {
-    for (def integration : integrations as Map<String, IntegrationSettings>) {
+    for (def integration : mekanismModules.integrations.get()) {
         if (integration.value.shouldCompile()) {
             if (integration.value.scope().hasBase) {
                 consumer.accept(getIntegrationSourceSet(integration.key).get())
             }
             if (integration.value.perModule().enabled()) {
-                for (String module : secondaryModules) {
+                for (String module : mekanismModules.secondaryModules.get()) {
                     if (integration.value.scope().hasBase) {
                         consumer.accept(getIntegrationSourceSet(integration.key, module).get())
                     }
@@ -488,7 +420,6 @@ void forEachIntegrationSourceSet(Consumer<SourceSet> consumer) {
 group = 'mekanism'
 def basicVersion = "${mod_version}." + (System.getenv('BUILD_NUMBER') ?: 'homebaked')
 version = "${minecraft_version}-${basicVersion}"
-project.base.archivesName = 'Mekanism'
 java {
     toolchain {
         languageVersion.set(JavaLanguageVersion.of("${java_version}"))
@@ -522,7 +453,7 @@ neoForge {
     mekanismMod.configure({
         modSourceSets.add((SourceSet) sourceSets.api)
         modSourceSets.add((SourceSet) sourceSets.main)
-        for (def integration : integrations as Map<String, IntegrationSettings>) {
+        for (def integration : mekanismModules.integrations.get()) {
             if (integration.value.shouldCompile() && integration.value.scope().hasBase) {
                 modSourceSets.add(getIntegrationSourceSet(integration.key))
             }
@@ -532,7 +463,7 @@ neoForge {
     mekanismDataMod.configure({
         modSourceSets = mekanismMod.get().modSourceSets
         modSourceSets.add((SourceSet) sourceSets.datagenMain)
-        for (def integration : integrations as Map<String, IntegrationSettings>) {
+        for (def integration : mekanismModules.integrations.get()) {
             if (integration.value.shouldCompile() && integration.value.scope().hasData) {
                 modSourceSets.add(getIntegrationDataSourceSet(integration.key))
             }
@@ -544,11 +475,11 @@ neoForge {
     })
     baseMods.add(mekanismMod.get())
     dataMods.add(mekanismDataMod.get())
-    for (String name : secondaryModules) {
+    for (String name : mekanismModules.secondaryModules.get()) {
         def moduleMod = mods.register(name)
         moduleMod.configure({
             modSourceSets.add(getSourceSet(name))
-            for (def integration : integrations as Map<String, IntegrationSettings>) {
+            for (def integration : mekanismModules.integrations.get()) {
                 if (integration.value.shouldCompile() && integration.value.perModule().enabled() && integration.value.scope().hasBase) {
                     modSourceSets.add(getIntegrationSourceSet(integration.key, name))
                 }
@@ -559,7 +490,7 @@ neoForge {
             final sourceSet = getSourceSet(name)
             modSourceSets.add(sourceSet)
             modSourceSets.add(sourceSet.flatMap(s -> getExtraSourceSet(s, 'datagen')))
-            for (def integration : integrations as Map<String, IntegrationSettings>) {
+            for (def integration : mekanismModules.integrations.get()) {
                 if (integration.value.shouldCompile() && integration.value.scope().hasData && integration.value.perModule().enabled()) {
                     if (integration.value.scope().hasBase) {
                         modSourceSets.add(getIntegrationSourceSet(integration.key, name))
@@ -620,7 +551,7 @@ neoForge {
 
         sourceSet = sourceSets.runData
 
-        for (String name : secondaryModules) {
+        for (String name : mekanismModules.secondaryModules.get()) {
             programArguments.addAll('--mod', 'mekanism' + name, '--existing', file("src/${name}/resources/").absolutePath)
         }
     })
@@ -702,9 +633,12 @@ tasks.named('test', Test, {
 })
 
 dependencies {
-    compileOnly(project(':annotation-processor'))
-    localRuntime(project(':annotation-processor'))
-    annotationProcessor(project(':annotation-processor'))
+    apiCompileOnly(project(':annotation-processor'))
+    apiLocalRuntime(project(':annotation-processor'))
+
+    apiAnnotationProcessor(project(':annotation-processor'))
+    // Necessary to set the right versions of the relevant transitive deps here
+    apiAnnotationProcessor(platform("net.neoforged:minecraft-dependencies:${project.minecraft_version}"))
 
     def testFrameWork = "net.neoforged:testframework:${neo_version}"
     gameTestImplementation(testFrameWork) {
@@ -741,7 +675,7 @@ dependencies {
     }
 
     if (ctm_version.startsWith(major_minecraft_version)) {
-        localRuntime("team.chisel.ctm:CTM:${ctm_version}")
+        apiLocalRuntime("team.chisel.ctm:CTM:${ctm_version}")
     }
 
     integrationTheOneProbeCompileOnly("mcjty.theoneprobe:theoneprobe:${top_version}:api")
@@ -810,23 +744,9 @@ def getManifestAttributes(String title) {
     ]
 }
 
-void addIntegrationFiles(AbstractCopyTask task, SourceSet baseSourceSet, Transformer<?, SourceSet> transformer) {
-    for (def integration : integrations as Map<String, IntegrationSettings>) {
-        if (integration.value.shouldCompile() && integration.value.scope().hasBase) {
-            if (baseSourceSet == sourceSets.main || integration.value.perModule().enabled()) {
-                def integrationSourceSet = getIntegrationSourceSet(integration.key, baseSourceSet.name)
-                task.from(integrationSourceSet.map(transformer))
-                task.dependsOn(integrationSourceSet.map(s -> s.classesTaskName))
-            }
-        }
-    }
-}
-
 tasks.named('jar', Jar, { jar ->
     dependsOn(apiClasses)
     duplicatesStrategy = DuplicatesStrategy.FAIL
-    from([sourceSets.api.output, sourceSets.main.output])
-    addIntegrationFiles(jar, sourceSets.main, s -> s.output)
     exclude('crafttweaker_parameter_names.json')
     manifest.attributes(getManifestAttributes('Mekanism'))
 })
@@ -835,37 +755,11 @@ tasks.named('sourcesJar', Jar, {
     dependsOn(classes, apiClasses)
     duplicatesStrategy = DuplicatesStrategy.FAIL
     //Note: Already contains main source set's sources by default
-    from(sourceSets.api.allJava, sourceSets.additions.allJava, sourceSets.generators.allJava, sourceSets.tools.allJava)
-    for (String name : secondaryModules) {
-        def secondarySourceSet = getSourceSet(name).get()
-        from(secondarySourceSet.allJava)
-        dependsOn(secondarySourceSet.classesTaskName)
-    }
-    forEachIntegrationSourceSet(integration -> {
-        from(integration.allJava)
-        dependsOn(integration.classesTaskName)
-    })
     manifest.attributes(getManifestAttributes('Mekanism'))
 })
 
-TaskProvider<Jar> secondaryJar(SourceSet sourceSet, String title) {
-    return tasks.register(sourceSet.jarTaskName, Jar, { jar ->
-        duplicatesStrategy = DuplicatesStrategy.FAIL
-        archiveClassifier.set(sourceSet.name)
-        from(sourceSet.output)
-        if (!title.isEmpty()) {
-            addIntegrationFiles(jar, sourceSet, s -> s.output)
-            archiveFileName.set("${title}-${project.version}.jar")
-        }
-        manifest.attributes(getManifestAttributes(title.isEmpty() ? 'Mekanism' : title))
-    }) as TaskProvider<Jar>
-}
-
-def apiJar = secondaryJar(sourceSets.api, '')
-def additionsJar = secondaryJar(sourceSets.additions, 'MekanismAdditions')
-def generatorsJar = secondaryJar(sourceSets.generators, 'MekanismGenerators')
-def toolsJar = secondaryJar(sourceSets.tools, 'MekanismTools')
-
+// TODO: reimplement this
+/*
 def mergeModuleResources = tasks.register('mergeModuleResources', MergeModuleResources, {
     dependsOn('classes', 'apiClasses')
     mustRunAfter('clean')
@@ -874,7 +768,7 @@ def mergeModuleResources = tasks.register('mergeModuleResources', MergeModuleRes
     //Note: We have to use classesDirs rather than generatedSourcesDirs to also include resources generated by the annotation process
     // and not just the java source files. We filter further along to ensure we only take services into account
     annotationGenerated = sourceSets.main.output.classesDirs
-    for (String name : secondaryModules) {
+    for (String name : mekanismModules.secondaryModules.get()) {
         SourceSet secondarySourceSet = getSourceSet(name).get()
         dependsOn(secondarySourceSet.classesTaskName)
         resources += tasks.named(secondarySourceSet.processResourcesTaskName).get().outputs.files
@@ -897,11 +791,12 @@ def allJar = tasks.register('allJar', AllJar, {
     pathsToExclude.set(mergeModuleResources.<RegularFile> flatMap(m -> m.pathsToExclude))
     apiOutput = sourceSets.api.output
     mainOutput = sourceSets.main.output
-    for (String name : secondaryModules) {
+    for (String name : mekanismModules.secondaryModules.get()) {
         secondaryModuleOutputs += getSourceSet(name).get().output
     }
     forEachIntegrationSourceSet(integration -> secondaryModuleOutputs += integration.output)
 })
+*/
 
 tasks.withType(JavaCompile).configureEach({ JavaCompile task ->
     task.options.encoding = 'UTF-8'
@@ -920,7 +815,9 @@ tasks.withType(Javadoc).configureEach({ Javadoc task ->
 })
 
 tasks.named('assemble', {
-    dependsOn(apiJar, jar, additionsJar, generatorsJar, toolsJar, allJar, sourcesJar)
+    // TODO: fix
+    //dependsOn(apiJar, jar, additionsJar, generatorsJar, toolsJar, allJar, sourcesJar)
+    dependsOn(apiJar, jar, additionsJar, generatorsJar, toolsJar)
 })
 
 tasks.register('generatePackageInfos', GeneratePackageInfos, {
@@ -928,17 +825,17 @@ tasks.register('generatePackageInfos', GeneratePackageInfos, {
     files.from(sourceSets.gameTest.java.srcDirTrees)
     files.from(sourceSets.test.java.srcDirTrees)
     files.from(sourceSets.main.java.srcDirTrees)
-    for (String extraType : extraTypes) {
+    for (String extraType : mekanismModules.extraTypes.get()) {
         files.from(getExtraSourceSet(sourceSets.main, extraType).get().java.srcDirTrees)
     }
-    for (String name : secondaryModules) {
+    for (String name : mekanismModules.secondaryModules.get()) {
         def sourceSet = getSourceSet(name).get()
         files.from(sourceSet.java.srcDirTrees)
-        for (String extraType : extraTypes) {
+        for (String extraType : mekanismModules.extraTypes.get()) {
             files.from(getExtraSourceSet(sourceSet, extraType).get().java.srcDirTrees)
         }
     }
-    for (def integration : integrations as Map<String, IntegrationSettings>) {
+    for (def integration : mekanismModules.integrations.get()) {
         def scope = integration.value.scope()
         if (scope.hasBase) {
             files.from(getIntegrationSourceSet(integration.key).get().java.srcDirTrees)
@@ -948,7 +845,7 @@ tasks.register('generatePackageInfos', GeneratePackageInfos, {
         }
         def perModule = integration.value.perModule()
         if (perModule.enabled()) {
-            for (String module : secondaryModules) {
+            for (String module : mekanismModules.secondaryModules.get()) {
                 if (scope.hasBase) {
                     files.from(getIntegrationSourceSet(integration.key, module).get().java.srcDirTrees)
                 }
@@ -971,14 +868,6 @@ tasks.register('optimizePng', OptimizePng, {
             inputFiles.from(fileTree(dir: dir, includes: pngPatterns))
         }
     }
-    //TODO: Make optimize png be fully compatible with the configuration cache?
-    notCompatibleWithConfigurationCache('Up to date check is not currently compatible with the configuration cache')
-    outputs.upToDateWhen {
-        //Validate that none of the files has changed size, as the odds that a file has the exact same size and has changed is very low for an image file
-        //Note: This is from Chat-GPT, I don't understand why the any check isn't just always true (and thus this being different from returning always false)
-        // but it seems to function properly(?), whereas just always returning false does not
-        !inputFiles.files.any { file -> file.length() != file.size() }
-    }
 })
 
 //properties to put in $HOME/.gradle/gradle.properties
@@ -988,11 +877,7 @@ def MODMAVEN_PW = System.getenv('MEK_MAVEN_PW') ?: (String) project.findProperty
 publishing {
     publications {
         register('maven', MavenPublication, {
-            from((SoftwareComponent) components.java)
-            groupId = project.group
-            version = project.version
-            artifactId = System.getenv('MAVEN_ARTIFACT') ?: project.base.archivesName.get()
-            artifacts = [apiJar, jar, generatorsJar, additionsJar, toolsJar, allJar, sourcesJar]
+            from(components.java)
             pom {
                 name.set('Mekanism')
                 packaging = 'jar'

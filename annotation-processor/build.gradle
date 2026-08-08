@@ -27,9 +27,15 @@ repositories {
     mavenCentral()
 }
 
+configurations {
+    def localImplementation = dependencyScope('localImplementation') 
+    ['compileClasspath', 'runtimeClasspath', 'testCompileClasspath', 'testRuntimeClasspath'].each{ named(it) { extendsFrom localImplementation } }
+}
+
 dependencies {
-    //Query the version of GSON and JSpecify used by the version of MC that we are developing for to ensure no extra files have to be downloaded
-    implementation(platform("net.neoforged:minecraft-dependencies:${project.minecraft_version}"))
+    // Query the version of GSON and JSpecify used by the version of MC that we are developing for to ensure no extra files have to be downloaded
+    // This is not exposed transitively, as it would conflict with the one used in the consuming project (which is the non-platform, but with the same capabilities)
+    localImplementation(platform("net.neoforged:minecraft-dependencies:${project.minecraft_version}"))
     implementation('org.jspecify:jspecify')
     implementation('com.google.code.gson:gson')
 

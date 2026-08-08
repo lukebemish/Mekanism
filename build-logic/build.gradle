@@ -1,0 +1,18 @@
+plugins {
+    id "groovy-gradle-plugin"
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation('org.ajoberstar.grgit:grgit-gradle:5.3.3')
+}
+
+gradlePlugin.plugins {
+    register("mekanism.conventions") {
+        // id is automatically inferred as "org.gradle.sample.simple-plugin"
+        implementationClass = "mekanism.BuildConventionPlugin"
+    }
+}

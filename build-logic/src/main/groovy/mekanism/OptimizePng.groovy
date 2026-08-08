@@ -5,6 +5,8 @@ import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.FileType
 import org.gradle.api.model.ObjectFactory
 import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 import org.gradle.work.ChangeType
@@ -14,13 +16,14 @@ import org.gradle.work.InputChanges
 import javax.inject.Inject
 
 abstract class OptimizePng extends DefaultTask {
-
     @InputFiles
+    @PathSensitive(PathSensitivity.RELATIVE)
     @Incremental
     final ConfigurableFileCollection inputFiles
 
     @Inject
     OptimizePng(ObjectFactory objects) {
+        this.outputs.upToDateWhen { true }
         this.inputFiles = objects.fileCollection()
     }
 
